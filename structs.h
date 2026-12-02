@@ -928,6 +928,40 @@ struct SpecialCommandGetPredictionRanking
 };
 #pragma pack(pop)
 
+#pragma pack(push, 1)
+struct SpecialCommandGetMiningScoreWithPredictionRanking
+{
+    struct Entry
+    {
+        unsigned char publicKey[32];
+        // Ranking value of the identity's best ANN: ((0xFFFF - shift) << 16) | error, 0xFFFFFFFF without a solution
+        unsigned int score;
+        // 0xFFFFFFFF while the identity is ranked by its training score
+        unsigned int predictionKey;
+        // 0: the identity has not qualified. Else the first hour its answers can count for
+        unsigned int firstHour;
+        // Attempts (hours counted for the identity) and how many of them were correct
+        unsigned int hours;
+        unsigned int correct;
+    };
+    static_assert(sizeof(Entry) == 52, "SpecialCommandGetMiningScoreWithPredictionRanking::Entry unexpected size");
+
+    unsigned long long everIncreasingNonceAndCommandType;
+    // 0: training. Else the tick the epoch switched in
+    unsigned int switchTick;
+    // Correct hours an identity needs to be ranked by its prediction accuracy
+    unsigned int minCorrect;
+    // Identities that have qualified; one without a place in the ranking has no entry
+    unsigned int numberOfQualified;
+    unsigned int numberOfEntries;
+    std::vector<Entry> entries;
+    static constexpr unsigned char type()
+    {
+        return 255;
+    }
+};
+#pragma pack(pop)
+
 struct SpecialCommandSetConsoleLoggingModeRequestAndResponse
 {
     unsigned long long everIncreasingNonceAndCommandType;
