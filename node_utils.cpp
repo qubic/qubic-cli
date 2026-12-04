@@ -2116,6 +2116,29 @@ void dumpUniverseToCSV(const char* input, const char* output){
     fclose(f);
 }
 
+// Receives sz bytes of a reply that has started to arrive. A node can pause in the middle of a large reply
+// for longer than the receive timeout, so the read goes on until no byte has arrived in maxEmptyReads reads
+// in a row. Returns the number of bytes received.
+static int receiveReplyData(QCPtr& qc, std::span<uint8_t> buffer, unsigned int sz, unsigned int maxEmptyReads = 10)
+{
+    unsigned int received = 0;
+    unsigned int emptyReads = 0;
+    while (received < sz && emptyReads < maxEmptyReads)
+    {
+        const int bytes = qc->receiveData(buffer.subspan(received), sz - received);
+        if (bytes > 0)
+        {
+            received += (unsigned int)bytes;
+            emptyReads = 0;
+        }
+        else
+        {
+            emptyReads++;
+        }
+    }
+    return (int)received;
+}
+
 // Asks the node for the prediction state of every identity that has qualified (operator command), on a
 // connection that is open already. switchTick is the tick the epoch switched to the prediction ranking in,
 // 0 while it is in training. Returns false if the node does not answer the command.
@@ -2174,7 +2197,7 @@ static bool fetchPredictionRanking(QCPtr& qc, const char* seed,
     entries.resize(numberOfEntries);
     if (contentSize != 0)
     {
-        const int contentBytes = qc->receiveData(std::span<uint8_t>((uint8_t*)entries.data(), (size_t)contentSize), (unsigned int)contentSize);
+        const int contentBytes = receiveReplyData(qc, std::span<uint8_t>((uint8_t*)entries.data(), (size_t)contentSize), (unsigned int)contentSize);
         if (contentBytes != (int)contentSize)
         {
             return false;
@@ -2260,7 +2283,7 @@ static bool fetchMiningScoreWithPredictionRanking(QCPtr& qc, const char* seed,
     entries.resize(numberOfEntries);
     if (contentSize != 0)
     {
-        const int contentBytes = qc->receiveData(std::span<uint8_t>((uint8_t*)entries.data(), (size_t)contentSize), (unsigned int)contentSize);
+        const int contentBytes = receiveReplyData(qc, std::span<uint8_t>((uint8_t*)entries.data(), (size_t)contentSize), (unsigned int)contentSize);
         if (contentBytes != (int)contentSize)
         {
             return false;
@@ -2482,7 +2505,12 @@ void getMiningScoreRanking(const char* nodeIp, const int nodePort, const char* s
         return;
     }
     buffer.resize(contentSize);
-    qc->receiveAllDataOrThrowException(buffer, contentSize);
+    const int contentBytes = receiveReplyData(qc, buffer, (unsigned int)contentSize);
+    if (contentBytes != contentSize)
+    {
+        LOG("Received incomplete mining score ranking: expected %d bytes, received %d bytes\n", contentSize, contentBytes);
+        return;
+    }
     uint8_t* data = buffer.data();
     // Get data out
     unsigned char* ptr = data;
