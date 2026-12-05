@@ -2116,6 +2116,29 @@ void dumpUniverseToCSV(const char* input, const char* output){
     fclose(f);
 }
 
+// Receives sz bytes of a reply that has started to arrive. A node can pause in the middle of a large reply
+// for longer than the receive timeout, so the read goes on until no byte has arrived in maxEmptyReads reads
+// in a row. Returns the number of bytes received.
+static int receiveReplyData(QCPtr& qc, std::span<uint8_t> buffer, unsigned int sz, unsigned int maxEmptyReads = 10)
+{
+    unsigned int received = 0;
+    unsigned int emptyReads = 0;
+    while (received < sz && emptyReads < maxEmptyReads)
+    {
+        const int bytes = qc->receiveData(buffer.subspan(received), sz - received);
+        if (bytes > 0)
+        {
+            received += (unsigned int)bytes;
+            emptyReads = 0;
+        }
+        else
+        {
+            emptyReads++;
+        }
+    }
+    return (int)received;
+}
+
 // Asks the node for the prediction state of every identity that has qualified (operator command), on a
 // connection that is open already. switchTick is the tick the epoch switched to the prediction ranking in,
 // 0 while it is in training. Returns false if the node does not answer the command.
@@ -2174,7 +2197,7 @@ static bool fetchPredictionRanking(QCPtr& qc, const char* seed,
     entries.resize(numberOfEntries);
     if (contentSize != 0)
     {
-        const int contentBytes = qc->receiveData(std::span<uint8_t>((uint8_t*)entries.data(), (size_t)contentSize), (unsigned int)contentSize);
+        const int contentBytes = receiveReplyData(qc, std::span<uint8_t>((uint8_t*)entries.data(), (size_t)contentSize), (unsigned int)contentSize);
         if (contentBytes != (int)contentSize)
         {
             return false;
@@ -2184,10 +2207,101 @@ static bool fetchPredictionRanking(QCPtr& qc, const char* seed,
     return true;
 }
 
+// Asks the node for its mining score ranking with the prediction state of every miner (operator command), on a
+// connection that is open already. The entries are in the node's ranking order. minCorrect is the number of
+// correct hours an identity needs to be ranked by prediction, numberOfQualified the number of identities that
+// have qualified. Returns false if the node does not answer the command; the connection may then hold unread
+// bytes of a reply and must not be used again.
+static bool fetchMiningScoreWithPredictionRanking(QCPtr& qc, const char* seed,
+    unsigned int& switchTick, unsigned int& minCorrect, unsigned int& numberOfQualified,
+    std::vector<SpecialCommandGetMiningScoreWithPredictionRanking::Entry>& entries)
+{
+    uint8_t privateKey[32] = {0};
+    uint8_t sourcePublicKey[32] = {0};
+    uint8_t subseed[32] = {0};
+    uint8_t digest[32] = {0};
+    uint8_t signature[64] = {0};
+
+    struct {
+        RequestResponseHeader header;
+        SpecialCommand cmd;
+        uint8_t signature[64];
+    } packet;
+    packet.header.setSize(sizeof(packet));
+    packet.header.randomizeDejavu();
+    packet.header.setType(PROCESS_SPECIAL_COMMAND);
+    uint64_t curTime = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    uint64_t commandByte = (uint64_t)(SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING) << 56;
+    packet.cmd.everIncreasingNonceAndCommandType = commandByte | curTime;
+    getSubseedFromSeed((uint8_t*)seed, subseed);
+    getPrivateKeyFromSubSeed(subseed, privateKey);
+    getPublicKeyFromPrivateKey(privateKey, sourcePublicKey);
+    KangarooTwelve((unsigned char*)&packet.cmd,
+                   sizeof(packet.cmd),
+                   digest,
+                   32);
+    sign(subseed, sourcePublicKey, digest, signature);
+    memcpy(packet.signature, signature, 64);
+    qc->sendData(packet);
+
+    // header, then everIncreasingNonceAndCommandType, switchTick, minCorrect, numberOfQualified and numberOfEntries
+    const unsigned int headerSize = sizeof(RequestResponseHeader);
+    const unsigned int fixedSize = headerSize + 8 + 4 + 4 + 4 + 4;
+    std::vector<uint8_t> buffer(fixedSize);
+    const int headerBytes = qc->receiveData(buffer, headerSize);
+    if (headerBytes != (int)headerSize)
+    {
+        return false;
+    }
+    // A node that refuses the command answers with another message type, such as an end response.
+    const RequestResponseHeader* replyHeader = (const RequestResponseHeader*)buffer.data();
+    if (replyHeader->type() != PROCESS_SPECIAL_COMMAND || replyHeader->size() < fixedSize)
+    {
+        return false;
+    }
+    const int fixedBytes = qc->receiveData(std::span<uint8_t>(buffer.data() + headerSize, fixedSize - headerSize), fixedSize - headerSize);
+    if (fixedBytes != (int)(fixedSize - headerSize))
+    {
+        return false;
+    }
+    const uint8_t* data = buffer.data() + headerSize;
+    unsigned long long nonce = 0;
+    unsigned int replySwitchTick = 0;
+    unsigned int replyMinCorrect = 0;
+    unsigned int replyNumberOfQualified = 0;
+    unsigned int numberOfEntries = 0;
+    memcpy(&nonce, data, 8);
+    memcpy(&replySwitchTick, data + 8, 4);
+    memcpy(&replyMinCorrect, data + 12, 4);
+    memcpy(&replyNumberOfQualified, data + 16, 4);
+    memcpy(&numberOfEntries, data + 20, 4);
+    const unsigned long long contentSize = (unsigned long long)numberOfEntries * sizeof(SpecialCommandGetMiningScoreWithPredictionRanking::Entry);
+    if (nonce != packet.cmd.everIncreasingNonceAndCommandType || replyHeader->size() != fixedSize + contentSize)
+    {
+        return false;
+    }
+    entries.resize(numberOfEntries);
+    if (contentSize != 0)
+    {
+        const int contentBytes = receiveReplyData(qc, std::span<uint8_t>((uint8_t*)entries.data(), (size_t)contentSize), (unsigned int)contentSize);
+        if (contentBytes != (int)contentSize)
+        {
+            return false;
+        }
+    }
+    switchTick = replySwitchTick;
+    minCorrect = replyMinCorrect;
+    numberOfQualified = replyNumberOfQualified;
+    return true;
+}
+
 // The ranking table with the prediction result of every identity. The order and the training result come
 // from the mining score ranking, the prediction result from the prediction ranking, joined by the identity.
+// numberOfQualified: identities that have qualified; one without a row in the ranking is counted but not shown.
+// minCorrect: correct hours an identity needs to be ranked by prediction, 0 if the node did not tell.
 static void printRankingWithPrediction(const SpecialCommandGetMiningScoreRanking& response, unsigned int switchTick,
-    const std::vector<SpecialCommandGetPredictionRanking::Entry>& entries)
+    const std::vector<SpecialCommandGetPredictionRanking::Entry>& entries, unsigned int numberOfQualified,
+    unsigned int minCorrect = 0)
 {
     std::map<std::array<uint8_t, 32>, unsigned int> entryOfIdentity;
     for (unsigned int i = 0; i < entries.size(); i++)
@@ -2202,6 +2316,7 @@ static void printRankingWithPrediction(const SpecialCommandGetMiningScoreRanking
     const unsigned int NO_MINER_SCORE = 0xFFFFFFFFU;
     unsigned int minersWithSolution = 0;
     unsigned int rankedByPrediction = 0;
+    unsigned int qualifiedWithRow = 0;
 
     // Two groups of columns: the identity's best ANN, and the answers of its latest accepted ANN.
     LOG("%-74s%-20s%s\n", "", "Training (best ANN)", "Prediction (latest accepted ANN)");
@@ -2233,6 +2348,7 @@ static void printRankingWithPrediction(const SpecialCommandGetMiningScoreRanking
             hours = entry.hours;
             correct = entry.correct;
             isRankedByPrediction = (entry.predictionKey != SpecialCommandGetPredictionRanking::NO_PREDICTION_KEY);
+            qualifiedWithRow++;
         }
         char accuracy[16] = "-";
         if (hours != 0)
@@ -2248,7 +2364,15 @@ static void printRankingWithPrediction(const SpecialCommandGetMiningScoreRanking
     }
 
     LOG("Miners with at least one solution: %u of %u\n", minersWithSolution, response.numRankings);
-    LOG("Qualified for the prediction: %u, ranked by prediction: %u\n", (unsigned int)entries.size(), rankedByPrediction);
+    LOG("Qualified for the prediction: %u, ranked by prediction: %u\n", numberOfQualified, rankedByPrediction);
+    if (qualifiedWithRow < numberOfQualified)
+    {
+        LOG("Qualified identities without a row in the ranking (not shown): %u\n", numberOfQualified - qualifiedWithRow);
+    }
+    if (minCorrect != 0)
+    {
+        LOG("An identity is ranked by prediction once it has %u correct hours.\n", minCorrect);
+    }
     if (switchTick == 0)
     {
         LOG("Prediction ranking: not switched, every identity is ranked by training.\n");
@@ -2257,15 +2381,70 @@ static void printRankingWithPrediction(const SpecialCommandGetMiningScoreRanking
     {
         LOG("Prediction ranking: since tick %u. The rows are in the node's order: identities ranked by prediction first, then those ranked by training.\n", switchTick);
     }
-    LOG("Rows 1 to %u are the computors of this epoch, the rows after them the candidates; each group is ranked on its own.\n", NUMBER_OF_COMPUTORS);
+    if (response.numRankings > NUMBER_OF_COMPUTORS)
+    {
+        LOG("Rows 1 to %u are the computors of this epoch, the rows after them the candidates; each group is ranked on its own.\n", NUMBER_OF_COMPUTORS);
+    }
     LOG("Shift and Error are of the identity's best ANN. Attempts (counted hours), Correct and Accuracy are of its answers,\n");
     LOG("which its latest accepted ANN gives. The two can be different ANNs.\n");
     LOG("WARNING: This is raw miner score data from the node and is NOT the final ranking list.\n");
     LOG("Check processTick function in core node to have the latest ranking logic\n");
 }
 
+// The ranking table from the reply of the mining score with prediction ranking command: its rows are in the
+// node's order already and each one carries the prediction result of its identity.
+static void printMiningScoreWithPredictionRanking(unsigned int switchTick, unsigned int minCorrect, unsigned int numberOfQualified,
+    const std::vector<SpecialCommandGetMiningScoreWithPredictionRanking::Entry>& minerEntries)
+{
+    SpecialCommandGetMiningScoreRanking response;
+    response.numRankings = (unsigned int)minerEntries.size();
+    response.rankings.resize(minerEntries.size());
+    std::vector<SpecialCommandGetPredictionRanking::Entry> predictionEntries;
+    for (size_t i = 0; i < minerEntries.size(); i++)
+    {
+        const SpecialCommandGetMiningScoreWithPredictionRanking::Entry& miner = minerEntries[i];
+        memcpy(response.rankings[i].minerPublicKey, miner.publicKey, 32);
+        response.rankings[i].minerScore = miner.score;
+        if (miner.firstHour != 0)
+        {
+            SpecialCommandGetPredictionRanking::Entry entry;
+            memcpy(entry.publicKey, miner.publicKey, 32);
+            entry.firstHour = miner.firstHour;
+            entry.hours = miner.hours;
+            entry.correct = miner.correct;
+            entry.predictionKey = miner.predictionKey;
+            predictionEntries.push_back(entry);
+        }
+    }
+    LOG("Total miner: %u\n", response.numRankings);
+    printRankingWithPrediction(response, switchTick, predictionEntries, numberOfQualified, minCorrect);
+}
+
 void getMiningScoreRanking(const char* nodeIp, const int nodePort, const char* seed)
 {
+    auto qc = make_qc(nodeIp, nodePort);
+
+    // A node with the mining score with prediction ranking command gives the whole table in one reply. A node
+    // without it does not answer, and the table is then built from the mining score ranking and the prediction
+    // ranking. The print-only mode prints one packet, which stays the one of the mining score ranking.
+    if (g_printToScreen[0] == 0)
+    {
+        unsigned int switchTick = 0;
+        unsigned int minCorrect = 0;
+        unsigned int numberOfQualified = 0;
+        std::vector<SpecialCommandGetMiningScoreWithPredictionRanking::Entry> minerEntries;
+        const bool hasCombinedRanking = fetchMiningScoreWithPredictionRanking(qc, seed, switchTick, minCorrect, numberOfQualified, minerEntries);
+        if (hasCombinedRanking && minerEntries.size() >= NUMBER_OF_COMPUTORS)
+        {
+            printMiningScoreWithPredictionRanking(switchTick, minCorrect, numberOfQualified, minerEntries);
+            return;
+        }
+        // The connection may hold unread bytes of a reply, so the commands below get a new one. The first is
+        // closed before the second is opened: a node can have a single free slot.
+        qc.reset();
+        qc = make_qc(nodeIp, nodePort);
+    }
+
     uint8_t privateKey[32] = {0};
     uint8_t sourcePublicKey[32] = {0};
     uint8_t subseed[32] = {0};
@@ -2292,7 +2471,6 @@ void getMiningScoreRanking(const char* nodeIp, const int nodePort, const char* s
                    32);
     sign(subseed, sourcePublicKey, digest, signature);
     memcpy(packet.signature, signature, 64);
-    auto qc = make_qc(nodeIp, nodePort);
     qc->sendData(packet);
 
     SpecialCommandGetMiningScoreRanking response;
@@ -2330,7 +2508,12 @@ void getMiningScoreRanking(const char* nodeIp, const int nodePort, const char* s
         return;
     }
     buffer.resize(contentSize);
-    qc->receiveAllDataOrThrowException(buffer, contentSize);
+    const int contentBytes = receiveReplyData(qc, buffer, (unsigned int)contentSize);
+    if (contentBytes != contentSize)
+    {
+        LOG("Received incomplete mining score ranking: expected %d bytes, received %d bytes\n", contentSize, contentBytes);
+        return;
+    }
     uint8_t* data = buffer.data();
     // Get data out
     unsigned char* ptr = data;
@@ -2360,7 +2543,7 @@ void getMiningScoreRanking(const char* nodeIp, const int nodePort, const char* s
         }
         if (hasPredictionRanking)
         {
-            printRankingWithPrediction(response, switchTick, predictionEntries);
+            printRankingWithPrediction(response, switchTick, predictionEntries, (unsigned int)predictionEntries.size());
             return;
         }
         LOG("The node did not answer the prediction ranking command: mining score ranking only.\n");
