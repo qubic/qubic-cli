@@ -2381,7 +2381,10 @@ static void printRankingWithPrediction(const SpecialCommandGetMiningScoreRanking
     {
         LOG("Prediction ranking: since tick %u. The rows are in the node's order: identities ranked by prediction first, then those ranked by training.\n", switchTick);
     }
-    LOG("Rows 1 to %u are the computors of this epoch, the rows after them the candidates; each group is ranked on its own.\n", NUMBER_OF_COMPUTORS);
+    if (response.numRankings > NUMBER_OF_COMPUTORS)
+    {
+        LOG("Rows 1 to %u are the computors of this epoch, the rows after them the candidates; each group is ranked on its own.\n", NUMBER_OF_COMPUTORS);
+    }
     LOG("Shift and Error are of the identity's best ANN. Attempts (counted hours), Correct and Accuracy are of its answers,\n");
     LOG("which its latest accepted ANN gives. The two can be different ANNs.\n");
     LOG("WARNING: This is raw miner score data from the node and is NOT the final ranking list.\n");
