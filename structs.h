@@ -437,6 +437,7 @@ struct RevenueData
     unsigned long long txScore[NUMBER_OF_COMPUTORS];
     unsigned long long oracleScore[NUMBER_OF_COMPUTORS];
     unsigned long long dogeScore[NUMBER_OF_COMPUTORS];
+    unsigned long long tickTxFactor[NUMBER_OF_COMPUTORS];   // average TX factor of the ticks led so far, in [0, REVENUE_SCALE], the paid TX factor
 
     static constexpr unsigned char type()
     {
@@ -444,6 +445,7 @@ struct RevenueData
     }
 };
 #pragma pack(pop)
+static_assert(sizeof(RevenueData) == 4 + 2 + 8 + 4 * 8 * NUMBER_OF_COMPUTORS, "Something is wrong with the struct size.");
 
 struct TickData
 {

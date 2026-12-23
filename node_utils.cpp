@@ -247,7 +247,7 @@ void dumpRevenueDataFromNode(const char* nodeIp, int nodePort, const char* outpu
     packet.header.setType(REQUEST_REVENUE_DATA);
     qc->sendData(packet);
 
-    // RevenueData is ~16 KB; receive into a heap buffer to avoid a large stack frame.
+    // RevenueData is ~21 KB; receive into a heap buffer to avoid a large stack frame.
     auto result = std::make_unique<RevenueData>();
     try
     {
@@ -263,7 +263,11 @@ void dumpRevenueDataFromNode(const char* nodeIp, int nodePort, const char* outpu
     auto txF = std::make_unique<unsigned long long[]>(NUMBER_OF_COMPUTORS);
     auto oracleF = std::make_unique<unsigned long long[]>(NUMBER_OF_COMPUTORS);
     auto dogeF = std::make_unique<unsigned long long[]>(NUMBER_OF_COMPUTORS);
-    revComputeFactor(result->txScore, /*noActivityValve=*/false, txF.get());
+    // The paid TX factor is the node's per-tick average (0 for a computor that has led no tick yet).
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+    {
+        txF[i] = result->tickTxFactor[i];
+    }
     revComputeFactor(result->oracleScore, /*noActivityValve=*/true, oracleF.get());
     revComputeFactor(result->dogeScore, /*noActivityValve=*/true, dogeF.get());
 
